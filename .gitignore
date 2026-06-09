@@ -216,3 +216,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# NMS Healthcare Sales Tool generated public-data exports and local files
+.env.*
+outputs/*
+!outputs/.gitkeep
+data/*
+!data/.gitkeep
+*.csv
+*.xlsx
+*.xls
