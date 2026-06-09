@@ -17,6 +17,7 @@ import requests
 from disease_keywords import build_disease_query_terms
 from normalize_departments import normalize_department
 from scoring import calculate_score
+from summarize_results import export_notebooklm_bundle
 
 NCBI_EUTILS_BASE_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 PUBMED_DATABASE = "pubmed"
@@ -40,6 +41,9 @@ OUTPUT_COLUMNS = [
     "Title",
     "Year",
     "Journal",
+    "Abstract",
+    "DOI",
+    "PubMed URL",
     "Authors",
     "First author",
     "Last author",
@@ -136,23 +140,74 @@ def _request_eutils(endpoint: str, params: dict[str, Any]) -> requests.Response:
     return response
 
 
-def search_pmids(query: str, retmax: int = DEFAULT_RETMAX, email: str | None = None, tool: str = "nms-healthcare-sales-tool") -> list[str]:
-    """Search PubMed with ESearch and return PMIDs."""
+def search_pmids_page(
+    query: str,
+    retmax: int = DEFAULT_RETMAX,
+    retstart: int = 0,
+    email: str | None = None,
+    tool: str = "nms-healthcare-sales-tool",
+) -> tuple[list[str], int]:
+    """Search PubMed with ESearch and return one PMID page plus total count."""
 
     if retmax < 1:
         raise ValueError("retmax must be at least 1.")
+    if retstart < 0:
+        raise ValueError("retstart must be non-negative.")
     params: dict[str, Any] = {
         "db": PUBMED_DATABASE,
         "term": query,
         "retmode": "json",
         "retmax": retmax,
+        "retstart": retstart,
         "sort": "pub+date",
         "tool": tool,
     }
     if email:
         params["email"] = email
     payload = _request_eutils("esearch.fcgi", params).json()
-    return payload.get("esearchresult", {}).get("idlist", [])
+    result = payload.get("esearchresult", {})
+    return result.get("idlist", []), int(result.get("count", 0))
+
+
+def search_pmids(query: str, retmax: int = DEFAULT_RETMAX, email: str | None = None, tool: str = "nms-healthcare-sales-tool") -> list[str]:
+    """Search PubMed with ESearch and return PMIDs."""
+
+    pmids, _ = search_pmids_page(query, retmax=retmax, email=email, tool=tool)
+    return pmids
+
+
+def search_all_pmids(
+    query: str,
+    max_records: int = 1000,
+    page_size: int = 100,
+    email: str | None = None,
+    tool: str = "nms-healthcare-sales-tool",
+    request_delay_seconds: float = 0.34,
+) -> tuple[list[str], int]:
+    """Page through ESearch results and return up to ``max_records`` PMIDs."""
+
+    if max_records < 1:
+        raise ValueError("max_records must be at least 1.")
+    if page_size < 1:
+        raise ValueError("page_size must be at least 1.")
+
+    all_pmids: list[str] = []
+    total_count = 0
+    for retstart in range(0, max_records, page_size):
+        retmax = min(page_size, max_records - retstart)
+        pmids, total_count = search_pmids_page(
+            query,
+            retmax=retmax,
+            retstart=retstart,
+            email=email,
+            tool=tool,
+        )
+        all_pmids.extend(pmids)
+        if len(all_pmids) >= min(total_count, max_records) or not pmids:
+            break
+        if request_delay_seconds > 0:
+            time.sleep(request_delay_seconds)
+    return all_pmids, total_count
 
 
 def fetch_pubmed_xml(pmids: list[str], email: str | None = None, tool: str = "nms-healthcare-sales-tool") -> str:
@@ -172,6 +227,21 @@ def _text(element: ET.Element | None) -> str:
 
 def _element_text(element: ET.Element | None) -> str:
     return "".join(element.itertext()).strip() if element is not None else ""
+
+
+def _abstract_text(article: ET.Element) -> str:
+    parts = [_element_text(element) for element in article.findall(".//Abstract/AbstractText")]
+    return "\n".join(part for part in parts if part)
+
+
+def _doi(article: ET.Element) -> str:
+    for article_id in article.findall(".//ArticleId"):
+        if article_id.attrib.get("IdType") == "doi":
+            return _element_text(article_id)
+    for elocation in article.findall(".//ELocationID"):
+        if elocation.attrib.get("EIdType") == "doi":
+            return _element_text(elocation)
+    return ""
 
 
 def _publication_year(article: ET.Element) -> str:
@@ -254,6 +324,9 @@ def parse_pubmed_xml(xml_text: str, *, disease_area: str, search_keyword: str, p
                 "Title": _element_text(article.find(".//ArticleTitle")),
                 "Year": year,
                 "Journal": _text(article.find(".//Journal/Title")) or _text(article.find(".//Journal/ISOAbbreviation")),
+                "Abstract": _abstract_text(article),
+                "DOI": _doi(article),
+                "PubMed URL": f"https://pubmed.ncbi.nlm.nih.gov/{_text(article.find('.//PMID'))}/" if _text(article.find(".//PMID")) else "",
                 "Authors": "; ".join(author_names),
                 "First author": first_author,
                 "Last author": last_author,
@@ -293,6 +366,42 @@ def search_pubmed(
         time.sleep(request_delay_seconds)
     xml_text = fetch_pubmed_xml(pmids, email=email)
     return parse_pubmed_xml(xml_text, disease_area=disease_area, search_keyword=search_keyword, pubmed_query=components.final_query), components
+
+
+def search_pubmed_all(
+    search_keyword: str,
+    disease_category: str | None = None,
+    start_year: int | None = None,
+    end_year: int | None = None,
+    department_terms: list[str] | None = None,
+    max_records: int = 1000,
+    page_size: int = 100,
+    fetch_batch_size: int = 100,
+    email: str | None = None,
+    request_delay_seconds: float = 0.34,
+) -> tuple[pd.DataFrame, QueryComponents, int]:
+    """Retrieve up to ``max_records`` matching PubMed records with pagination."""
+
+    disease_area, components = build_query_components(search_keyword, disease_category, start_year, end_year, department_terms)
+    pmids, total_count = search_all_pmids(
+        components.final_query,
+        max_records=max_records,
+        page_size=page_size,
+        email=email,
+        request_delay_seconds=request_delay_seconds,
+    )
+
+    frames: list[pd.DataFrame] = []
+    for start in range(0, len(pmids), fetch_batch_size):
+        batch_pmids = pmids[start : start + fetch_batch_size]
+        xml_text = fetch_pubmed_xml(batch_pmids, email=email)
+        frames.append(parse_pubmed_xml(xml_text, disease_area=disease_area, search_keyword=search_keyword, pubmed_query=components.final_query))
+        if request_delay_seconds > 0 and start + fetch_batch_size < len(pmids):
+            time.sleep(request_delay_seconds)
+
+    if not frames:
+        return pd.DataFrame(columns=OUTPUT_COLUMNS), components, total_count
+    return pd.concat(frames, ignore_index=True), components, total_count
 
 
 def _safe_filename(value: str) -> str:
@@ -336,19 +445,34 @@ def main() -> None:
     parser.add_argument("--end-year", type=int, default=None, help="Optional publication end year")
     parser.add_argument("--department-terms", default=None, help="Optional comma-separated affiliation department terms")
     parser.add_argument("--retmax", type=int, default=10, help="Maximum PubMed records to retrieve")
+    parser.add_argument("--all", action="store_true", help="Page through all matches up to --max-records")
+    parser.add_argument("--max-records", type=int, default=1000, help="Safety cap for --all mode")
     parser.add_argument("--email", default=None, help="Optional email for NCBI E-utilities requests")
     parser.add_argument("--export", action="store_true", help="Export results to CSV and Excel under outputs/")
+    parser.add_argument("--notebooklm-export", action="store_true", help="Export NotebookLM Excel bundle and Markdown summary")
     args = parser.parse_args()
 
-    dataframe, components = search_pubmed(
-        search_keyword=args.keyword,
-        disease_category=args.category,
-        start_year=args.start_year,
-        end_year=args.end_year,
-        department_terms=_parse_department_terms(args.department_terms),
-        retmax=args.retmax,
-        email=args.email,
-    )
+    if args.all:
+        dataframe, components, total_count = search_pubmed_all(
+            search_keyword=args.keyword,
+            disease_category=args.category,
+            start_year=args.start_year,
+            end_year=args.end_year,
+            department_terms=_parse_department_terms(args.department_terms),
+            max_records=args.max_records,
+            email=args.email,
+        )
+        print(f"Total matching PubMed records: {total_count}")
+    else:
+        dataframe, components = search_pubmed(
+            search_keyword=args.keyword,
+            disease_category=args.category,
+            start_year=args.start_year,
+            end_year=args.end_year,
+            department_terms=_parse_department_terms(args.department_terms),
+            retmax=args.retmax,
+            email=args.email,
+        )
     print("PubMed query:")
     print(components.final_query)
     print(f"Retrieved records: {len(dataframe)}")
@@ -363,6 +487,15 @@ def main() -> None:
         )
         print(f"CSV saved to: {paths['csv']}")
         print(f"Excel saved to: {paths['excel']}")
+    if args.notebooklm_export:
+        bundle_paths = export_notebooklm_bundle(
+            dataframe,
+            components,
+            args.keyword,
+            total_count=total_count if args.all else None,
+        )
+        print(f"NotebookLM Excel saved to: {bundle_paths['excel']}")
+        print(f"NotebookLM Markdown saved to: {bundle_paths['markdown']}")
 
 
 if __name__ == "__main__":

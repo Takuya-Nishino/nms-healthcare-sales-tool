@@ -11,6 +11,7 @@ from disease_keywords import build_disease_query_terms, list_categories
 from normalize_departments import UNKNOWN_DEPARTMENT, normalize_department
 from pubmed_search import build_query_components, export_results, parse_pubmed_xml
 from scoring import calculate_score, is_recent_publication
+from summarize_results import build_markdown_summary, export_notebooklm_bundle, summarize_departments
 
 
 class CorePrototypeTests(unittest.TestCase):
@@ -68,6 +69,32 @@ class CorePrototypeTests(unittest.TestCase):
             paths = export_results(pd.DataFrame([{"PMID": "1", "Title": "Example"}]), "Emergency medicine", output_dir=tmpdir)
             self.assertTrue(Path(paths["csv"]).exists())
             self.assertTrue(Path(paths["excel"]).exists())
+
+    def test_notebooklm_summary_bundle(self) -> None:
+        dataframe = pd.DataFrame(
+            [
+                {
+                    "PMID": "1",
+                    "Year": "2026",
+                    "Title": "Example",
+                    "Journal": "Journal",
+                    "Disease area": "Emergency medicine",
+                    "Normalized department": "Emergency Medicine",
+                    "First author": "A Author",
+                    "Last author": "B Author",
+                    "Score": 8,
+                    "PubMed URL": "https://pubmed.ncbi.nlm.nih.gov/1/",
+                }
+            ]
+        )
+        _, components = build_query_components("救急", start_year=2021, end_year=2026)
+        self.assertEqual(summarize_departments(dataframe).loc[0, "Publications"], 1)
+        markdown = build_markdown_summary(dataframe, components, "救急", total_count=1)
+        self.assertIn("NMS PubMed Activity Summary", markdown)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            paths = export_notebooklm_bundle(dataframe, components, "救急", output_dir=tmpdir, total_count=1)
+            self.assertTrue(Path(paths["excel"]).exists())
+            self.assertTrue(Path(paths["markdown"]).exists())
 
 
 if __name__ == "__main__":

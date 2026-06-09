@@ -36,6 +36,8 @@ python verify_install.py
 - CSV / Excel 出力
 - Streamlit UI
 - CLI 実行
+- 全件取得モード（安全上限付き）
+- NotebookLM 用 Excel 複数シート / Markdown 要約出力
 - ローカル検証スクリプトと unit tests
 
 ## Anaconda base でのセットアップ
